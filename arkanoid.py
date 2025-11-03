@@ -17,9 +17,9 @@ PADDLE_WIDTH_DECREMENT = 8
 PADDLE_MIN_WIDTH = 70
 BALL_SIZE = 16
 BALL_SPEED = 5.0
-BALL_SPEED_INCREMENT_LEVEL = 0.35
-BALL_SPEED_INCREMENT_BRICK = 0.15
-BRICKS_PER_SPEEDUP = 12
+BALL_SPEED_INCREMENT_LEVEL = 0.4
+BALL_SPEED_INCREMENT_BRICK = 0.25
+BRICKS_PER_SPEEDUP = 8
 BRICK_ROWS = 6
 BRICK_COLUMNS = 10
 BRICK_WIDTH = 70
@@ -96,6 +96,97 @@ def clamp(value: float, minimum: float, maximum: float) -> float:
     return max(minimum, min(value, maximum))
 
 
+def blend_colors(base: Color, target: Color, factor: float) -> Color:
+    factor = clamp(factor, 0.0, 1.0)
+    return tuple(
+        int(base[i] + (target[i] - base[i]) * factor) for i in range(3)
+    )  # type: ignore
+
+
+def draw_powerup_icon(surface: pygame.Surface, rect: pygame.Rect, kind: str) -> None:
+    center = rect.center
+    icon_rect = rect.inflate(-rect.width // 3, -rect.height // 3)
+    icon_rect = icon_rect if icon_rect.width > 0 and icon_rect.height > 0 else rect
+    if kind == "slow":
+        radius = icon_rect.width // 2
+        pygame.draw.circle(surface, WHITE, center, radius, 2)
+        pygame.draw.line(
+            surface,
+            WHITE,
+            center,
+            (center[0], center[1] - radius + 4),
+            2,
+        )
+        pygame.draw.line(
+            surface,
+            WHITE,
+            center,
+            (center[0] + radius - 4, center[1]),
+            2,
+        )
+    elif kind == "widen":
+        arrow_width = icon_rect.width // 2
+        mid_y = center[1]
+        pygame.draw.line(
+            surface,
+            WHITE,
+            (center[0] - arrow_width, mid_y),
+            (center[0] + arrow_width, mid_y),
+            3,
+        )
+        pygame.draw.polygon(
+            surface,
+            WHITE,
+            [
+                (center[0] - arrow_width, mid_y),
+                (center[0] - arrow_width + 6, mid_y - 6),
+                (center[0] - arrow_width + 6, mid_y + 6),
+            ],
+        )
+        pygame.draw.polygon(
+            surface,
+            WHITE,
+            [
+                (center[0] + arrow_width, mid_y),
+                (center[0] + arrow_width - 6, mid_y - 6),
+                (center[0] + arrow_width - 6, mid_y + 6),
+            ],
+        )
+    elif kind == "multiball":
+        radius = max(4, icon_rect.width // 5)
+        offsets = (-radius * 2, 0, radius * 2)
+        for offset in offsets:
+            pygame.draw.circle(surface, WHITE, (center[0] + offset, center[1]), radius)
+    elif kind == "sticky":
+        drop_points = [
+            (center[0], icon_rect.top),
+            (icon_rect.left, center[1]),
+            (center[0], icon_rect.bottom),
+            (icon_rect.right, center[1]),
+        ]
+        pygame.draw.polygon(surface, WHITE, drop_points)
+        pygame.draw.circle(surface, WHITE, (center[0], icon_rect.bottom - 3), 3)
+    elif kind == "laser":
+        beam_rect = pygame.Rect(0, 0, max(4, icon_rect.width // 4), icon_rect.height)
+        beam_rect.center = center
+        pygame.draw.rect(surface, WHITE, beam_rect)
+        pygame.draw.circle(surface, WHITE, (center[0], icon_rect.top + 4), beam_rect.width // 2)
+    elif kind == "1up":
+        heart_width = icon_rect.width // 2
+        left_center = (center[0] - heart_width // 2, center[1] - heart_width // 4)
+        right_center = (center[0] + heart_width // 2, center[1] - heart_width // 4)
+        radius = max(3, heart_width // 2)
+        pygame.draw.circle(surface, WHITE, left_center, radius)
+        pygame.draw.circle(surface, WHITE, right_center, radius)
+        tip = (center[0], center[1] + heart_width // 2)
+        pygame.draw.polygon(surface, WHITE, [
+            (left_center[0] - radius, center[1] - heart_width // 4),
+            (right_center[0] + radius, center[1] - heart_width // 4),
+            tip,
+        ])
+
+
+
 @dataclass
 class Paddle:
     rect: pygame.Rect
@@ -145,7 +236,14 @@ class Ball:
 
     def release_from_paddle(self, speed: float) -> None:
         self.attached = False
-        self.velocity = pygame.Vector2(0, -speed)
+        horizontal = self.attachment_offset / max(1, self.rect.width // 2)
+        horizontal = clamp(horizontal, -1.2, 1.2)
+        direction = pygame.Vector2(horizontal, -1)
+        if direction.length_squared() == 0:
+            direction = pygame.Vector2(0, -1)
+        else:
+            direction = direction.normalize()
+        self.velocity = direction * speed
 
 
 @dataclass
@@ -155,11 +253,17 @@ class Brick:
     hit_points: int = 1
     destructible: bool = True
     explosive: bool = False
+    max_hit_points: int = 1
+
+    def __post_init__(self) -> None:
+        self.max_hit_points = max(1, self.hit_points)
 
     def draw(self, surface: pygame.Surface) -> None:
-        color = self.color
         if not self.destructible:
             color = (90, 90, 120)
+        else:
+            damage_ratio = 1.0 - clamp(self.hit_points / self.max_hit_points, 0.0, 1.0)
+            color = blend_colors(self.color, WHITE, damage_ratio * 0.65)
         pygame.draw.rect(surface, color, self.rect, border_radius=4)
         pygame.draw.rect(surface, BLACK, self.rect, width=2, border_radius=4)
         if self.explosive:
@@ -179,11 +283,10 @@ class PowerUp:
     def draw(self, surface: pygame.Surface) -> None:
         color = POWERUP_COLORS.get(self.kind, WHITE)
         pygame.draw.rect(surface, color, self.rect, border_radius=6)
-        text = str.upper(self.kind[0])
-        font = pygame.font.SysFont("arial", 18, bold=True)
-        label = font.render(text, True, BLACK)
-        label_rect = label.get_rect(center=self.rect.center)
-        surface.blit(label, label_rect)
+        inner_rect = self.rect.inflate(-6, -6)
+        accent = blend_colors(color, WHITE, 0.5)
+        pygame.draw.rect(surface, accent, inner_rect, width=2, border_radius=6)
+        draw_powerup_icon(surface, self.rect, self.kind)
 
 
 @dataclass
@@ -232,6 +335,9 @@ class ArkanoidGame:
         self.paddle_width_modifier = 1.0
         self.last_shot_time = 0
         self.laser_cooldown = 350
+        self.delta_ms = 0
+        self.time_since_speedup = 0
+        self.speedup_interval_ms = 6500
         self.running = True
         self.game_over = False
 
@@ -244,6 +350,7 @@ class ArkanoidGame:
         self.powerups.clear()
         self.laser_shots.clear()
         self.bricks_destroyed = 0
+        self.time_since_speedup = 0
         rng = random.Random(self.level)
         available_rows = (WINDOW_HEIGHT - BRICK_TOP_OFFSET - 200) // (
             BRICK_HEIGHT + BRICK_PADDING
@@ -307,6 +414,8 @@ class ArkanoidGame:
         )
         self.apply_paddle_width()
 
+        self.speedup_interval_ms = max(3500, 6500 - (self.level - 1) * 250)
+
     def update_paddle_width(self, width: float) -> None:
         center = self.paddle.rect.centerx
         self.paddle.rect.width = int(width)
@@ -334,18 +443,19 @@ class ArkanoidGame:
     def reset_balls(self) -> None:
         self.balls.clear()
         ball_rect = pygame.Rect(0, 0, BALL_SIZE, BALL_SIZE)
-        ball_rect.center = (WINDOW_WIDTH // 2, WINDOW_HEIGHT - 80)
-        ball_velocity = pygame.Vector2(0, -self.current_ball_speed())
-        ball = Ball(ball_rect, ball_velocity)
-        if self.sticky_enabled:
-            ball.attach_to_paddle(self.paddle)
-            ball.follow_paddle(self.paddle)
+        ball_rect.center = (
+            self.paddle.rect.centerx,
+            self.paddle.rect.top - BALL_SIZE // 2 - 2,
+        )
+        ball = Ball(ball_rect, pygame.Vector2(0, 0))
+        ball.attach_to_paddle(self.paddle)
+        ball.follow_paddle(self.paddle)
         self.balls.append(ball)
 
     # === BUCLE PRINCIPAL DEL JUEGO ===
     def run(self) -> None:
         while self.running:
-            self.clock.tick(FPS)
+            self.delta_ms = self.clock.tick(FPS)
             self.handle_events()
             if not self.game_over:
                 self.update_game()
@@ -369,7 +479,13 @@ class ArkanoidGame:
         self.paddle.speed = self.paddle_speed
         self.paddle.move(direction)
 
-        if self.sticky_enabled and keys[pygame.K_SPACE]:
+        if any(not ball.attached for ball in self.balls):
+            self.time_since_speedup += self.delta_ms
+            while self.time_since_speedup >= self.speedup_interval_ms:
+                self.time_since_speedup -= self.speedup_interval_ms
+                self.increase_ball_speed(0.12)
+
+        if keys[pygame.K_SPACE]:
             for ball in self.balls:
                 if ball.attached:
                     ball.release_from_paddle(self.current_ball_speed())
@@ -710,6 +826,7 @@ class ArkanoidGame:
         self.paddle_width_modifier = 1.0
         self.paddle_speed = PADDLE_SPEED
         self.sticky_enabled = False
+        self.time_since_speedup = 0
         self.create_level()
         self.paddle.rect.centerx = WINDOW_WIDTH // 2
         self.reset_balls()
